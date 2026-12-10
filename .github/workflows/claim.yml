@@ -1,0 +1,97 @@
+name: Oracle ARM Claim
+# Dat file nay vao: .github/workflows/claim.yml trong repo GitHub cua ban
+# Repo PHAI LA PUBLIC de duoc free unlimited minutes. Repo private chi co 2000 phut/thang, se het trong vai ngay.
+on:
+  schedule:
+    - cron: '*/10 * * * *'  # 10 phut / lan. GitHub co the delay vai phut, dung cron-job.org goi workflow_dispatch se on dinh hon
+  workflow_dispatch:
+
+jobs:
+  claim:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Cai OCI CLI
+        run: |
+          pip install -q oci-cli
+          oci --version
+
+      - name: Cau hinh OCI tu Secrets (khong commit key vao repo)
+        env:
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_REGION: ${{ secrets.OCI_REGION }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+        run: |
+          mkdir -p ~/.oci
+          printf '%s' "$OCI_PRIVATE_KEY" > ~/.oci/oci_api_key.pem
+          chmod 600 ~/.oci/oci_api_key.pem
+          cat > ~/.oci/config <<EOF
+          [DEFAULT]
+          user=$OCI_USER_OCID
+          fingerprint=$OCI_FINGERPRINT
+          tenancy=$OCI_TENANCY_OCID
+          region=$OCI_REGION
+          key_file=~/.oci/oci_api_key.pem
+          EOF
+          chmod 600 ~/.oci/config
+
+      - name: Thu tao may - xoay het AD, thu 2 OCPU/12GB roi 1 OCPU/6GB
+        env:
+          COMPARTMENT_ID: ${{ secrets.OCI_COMPARTMENT_ID }}
+          SUBNET_ID: ${{ secrets.OCI_SUBNET_ID }}
+          IMAGE_ID: ${{ secrets.OCI_IMAGE_ID }}
+          SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: |
+          set +e
+          # Lay danh sach AD
+          ADS=$(oci iam availability-domain list -c "$COMPARTMENT_ID" --query 'data[].name' --raw-output)
+          echo "ADs: $ADS"
+
+          # Kiem tra da co may roi thi dung
+          EXISTING=$(oci compute instance list -c "$COMPARTMENT_ID" --lifecycle-state RUNNING --query "data[?\"display-name\"=='hermes-vps'] | [0].id" --raw-output)
+          if [ -n "$EXISTING" ] && [ "$EXISTING" != "null" ]; then
+            echo "Da co may chay roi: $EXISTING, dung lai."
+            exit 0
+          fi
+
+          echo "$SSH_PUBLIC_KEY" > /tmp/ssh.pub
+
+          for SIZE in "2:12" "1:6"; do
+            OCPUS=${SIZE%:*}; MEM=${SIZE#*:}
+            for AD in $ADS; do
+              echo "[$(date)] Thu $OCPUS OCPU / ${MEM}GB o $AD"
+              OUT=$(oci compute instance launch \
+                --availability-domain "$AD" \
+                --compartment-id "$COMPARTMENT_ID" \
+                --shape VM.Standard.A1.Flex \
+                --shape-config "{\"ocpus\": $OCPUS, \"memoryInGBs\": $MEM}" \
+                --subnet-id "$SUBNET_ID" \
+                --image-id "$IMAGE_ID" \
+                --display-name hermes-vps \
+                --assign-public-ip true \
+                --boot-volume-size-in-gbs 50 \
+                --ssh-authorized-keys-file /tmp/ssh.pub 2>&1)
+              echo "$OUT"
+              if echo "$OUT" | grep -q "ocid1.instance"; then
+                echo "🎉 THANH CONG $OCPUS/$MEM o $AD"
+                IP=$(echo "$OUT" | grep -o '"public-ip": "[^"]*"' | head -1)
+                echo "IP: $IP"
+                # Gui thong bao qua ntfy.sh neu co dat NTFY_TOPIC
+                if [ -n "$NTFY_TOPIC" ]; then
+                  curl -s -d "Da tao xong Oracle VPS $OCPUS OCPU / ${MEM}GB o $AD. $IP" "https://ntfy.sh/$NTFY_TOPIC" || true
+                fi
+                exit 0
+              fi
+              if echo "$OUT" | grep -qi "TooManyRequests\|429"; then
+                echo "Bi rate-limit, nghi 60s"
+                sleep 60
+              fi
+              sleep 5
+            done
+          done
+          echo "Het capacity lan nay, cho cron lan sau (10 phut)."
+          # Exit 0 de workflow khong bao do - het capacity la binh thuong
+          exit 0
