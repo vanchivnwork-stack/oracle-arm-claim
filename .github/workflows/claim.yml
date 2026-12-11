@@ -6,6 +6,11 @@ on:
     - cron: '*/10 * * * *'  # 10 phut / lan. GitHub co the delay vai phut, dung cron-job.org goi workflow_dispatch se on dinh hon
   workflow_dispatch:
 
+# Chi chay 1 lan mot luc: lan chay sau cho lan truoc xong moi chay, khong chong nhau gay 429
+concurrency:
+  group: oracle-arm-claim
+  cancel-in-progress: false
+
 jobs:
   claim:
     runs-on: ubuntu-latest
@@ -89,7 +94,8 @@ jobs:
                 echo "Bi rate-limit, nghi 60s"
                 sleep 60
               fi
-              sleep 5
+              # Nghi 3 phut giua lan to va lan nho (gioi han Oracle khoang 2 phut) de tranh 429
+              sleep 180
             done
           done
           echo "Het capacity lan nay, cho cron lan sau (10 phut)."
