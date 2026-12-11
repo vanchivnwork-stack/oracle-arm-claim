@@ -46,8 +46,8 @@ jobs:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
         run: |
           set +e
-          # Lay danh sach AD
-          ADS=$(oci iam availability-domain list -c "$COMPARTMENT_ID" --query 'data[].name' --raw-output)
+          # Lay danh sach AD - oci tra ve dang JSON ["AD-1"], can loc bo [ ] " , de chi con ten AD that
+          ADS=$(oci iam availability-domain list -c "$COMPARTMENT_ID" --query 'data[].name' --raw-output | tr -d '[]",')
           echo "ADs: $ADS"
 
           # Kiem tra da co may roi thi dung
