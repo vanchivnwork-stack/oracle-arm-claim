@@ -1,8 +1,10 @@
 name: Oracle ARM Claim
 # Chi san 1 may duy nhat: VM.Standard.A1.Flex 2 OCPU / 12GB (bo han 1/6).
-# V1 TEST TAN SUAT: interval start-to-start bat dau 90s, moi lan Oracle tra loi that
-# "Out of host capacity" thi giam 10s (san 30s). Gap 429: nghi 180s, tang interval
-# them 60s (tran 180s) va khoa khong giam nua trong run nay.
+# V2 CHOT TAN SUAT: interval co dinh 180s start-to-start, khong tu giam nua.
+# Bang chung test V1 run #357 (2026-12-12): Oracle tra loi 1-2s; gap 80s bi 429,
+# gap 140s bi 429 o lan thu 3, gap 180s chay on 5 lan lien tiep het-cho.
+# Gap 429: nghi 180s, tang interval them 30s (tran 240s) cho phan con lai cua run.
+# Loop ~50 phut/run, cac run noi nhau qua hang doi concurrency.
 # --no-retry + OCI_CLI_MAX_RETRIES=0: moi lan xin la dung 1 API call.
 on:
   schedule:
@@ -16,7 +18,7 @@ concurrency:
 jobs:
   claim:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 60
     steps:
       - name: Cai OCI CLI
         run: |
@@ -44,7 +46,7 @@ jobs:
           EOF
           chmod 600 ~/.oci/config
 
-      - name: San 2 OCPU/12GB - test tan suat cao nhat khong 429 (V1)
+      - name: San 2 OCPU/12GB - interval co dinh 180s (V2)
         env:
           COMPARTMENT_ID: ${{ secrets.OCI_COMPARTMENT_ID }}
           SUBNET_ID: ${{ secrets.OCI_SUBNET_ID }}
@@ -67,9 +69,8 @@ jobs:
 
           echo "$SSH_PUBLIC_KEY" > /tmp/ssh.pub
 
-          LOOP_SECONDS=1500
-          INTERVAL=90
-          LOCKED=0
+          LOOP_SECONDS=3000
+          INTERVAL=180
           COUNT=0
           REAL=0
           COUNT429=0
@@ -78,7 +79,7 @@ jobs:
           LOOP_START=$(date +%s)
 
           summary() {
-            echo "=== TONG KET V1: tong_lan_xin=$COUNT kiem_tra_that=$REAL so_lan_429=$COUNT429 loi_khac=$OTHER interval_cuoi=${INTERVAL}s khoa_interval=$LOCKED ==="
+            echo "=== TONG KET V2: tong_lan_xin=$COUNT kiem_tra_that=$REAL so_lan_429=$COUNT429 loi_khac=$OTHER interval_cuoi=${INTERVAL}s ==="
           }
 
           while [ $(( $(date +%s) - LOOP_START )) -lt $LOOP_SECONDS ]; do
@@ -124,20 +125,16 @@ jobs:
               COUNT429=$((COUNT429 + 1))
               echo "LAN $COUNT | $START_UTC | interval_muc_tieu=${INTERVAL}s gap_thuc_te=${GAP}s oracle_tra_loi=${DUR}s | ket_qua=429 | BI 429 O INTERVAL=${INTERVAL}s"
               echo "$OUT" | head -20
-              INTERVAL=$((INTERVAL + 60))
-              if [ "$INTERVAL" -gt 180 ]; then INTERVAL=180; fi
-              LOCKED=1
-              echo "Nghi 180s, interval moi=${INTERVAL}s, khoa khong giam nua trong run nay."
+              INTERVAL=$((INTERVAL + 30))
+              if [ "$INTERVAL" -gt 240 ]; then INTERVAL=240; fi
+              echo "Nghi 180s, interval moi=${INTERVAL}s cho phan con lai cua run."
               sleep 180
             elif echo "$OUT" | grep -qiE "Out of host capacity|Out of capacity"; then
               REAL=$((REAL + 1))
               echo "LAN $COUNT | $START_UTC | interval_muc_tieu=${INTERVAL}s gap_thuc_te=${GAP}s oracle_tra_loi=${DUR}s | ket_qua=het-cho"
-              if [ "$LOCKED" -eq 0 ] && [ "$INTERVAL" -gt 30 ]; then
-                INTERVAL=$((INTERVAL - 10))
-              fi
               SLEEP=$((INTERVAL - DUR))
               if [ "$SLEEP" -lt 0 ]; then SLEEP=0; fi
-              echo "Interval tiep theo=${INTERVAL}s, ngu ${SLEEP}s."
+              echo "Interval giu nguyen ${INTERVAL}s, ngu ${SLEEP}s."
               sleep $SLEEP
             else
               OTHER=$((OTHER + 1))
@@ -149,5 +146,5 @@ jobs:
           done
 
           summary
-          echo "Het vong test V1 (~25 phut), cho run tiep theo trong hang doi."
+          echo "Het vong san V2 (~50 phut), cho run tiep theo trong hang doi."
           exit 0
