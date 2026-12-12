@@ -1,6 +1,8 @@
 name: Oracle ARM Claim
-# Chi san 1 may duy nhat: VM.Standard.A1.Flex 2 OCPU / 12GB (bo han 1/6).
-# V2 CHOT TAN SUAT: interval co dinh 180s start-to-start, khong tu giam nua.
+# V3 PAYG (2026-12-13): chi san 1 may duy nhat VM.Standard.A1.Flex 4 OCPU / 24GB.
+# Tai khoan da nang Pay As You Go; limit A1 Osaka da mo (250 core / 1666GB).
+# Khong san may nho giu chan song song de tranh vuot muc mien phi va bi tinh tien.
+# TAN SUAT: interval co dinh 180s start-to-start, khong tu giam nua.
 # Bang chung test V1 run #357 (2026-12-12): Oracle tra loi 1-2s; gap 80s bi 429,
 # gap 140s bi 429 o lan thu 3, gap 180s chay on 5 lan lien tiep het-cho.
 # Gap 429: nghi 180s, tang interval them 30s (tran 240s) cho phan con lai cua run.
@@ -46,7 +48,7 @@ jobs:
           EOF
           chmod 600 ~/.oci/config
 
-      - name: San 2 OCPU/12GB - interval co dinh 180s (V2)
+      - name: San 4 OCPU/24GB PAYG - interval co dinh 180s (V3)
         env:
           COMPARTMENT_ID: ${{ secrets.OCI_COMPARTMENT_ID }}
           SUBNET_ID: ${{ secrets.OCI_SUBNET_ID }}
@@ -79,7 +81,7 @@ jobs:
           LOOP_START=$(date +%s)
 
           summary() {
-            echo "=== TONG KET V2: tong_lan_xin=$COUNT kiem_tra_that=$REAL so_lan_429=$COUNT429 loi_khac=$OTHER interval_cuoi=${INTERVAL}s ==="
+            echo "=== TONG KET V3 PAYG 4/24: tong_lan_xin=$COUNT kiem_tra_that=$REAL so_lan_429=$COUNT429 loi_khac=$OTHER interval_cuoi=${INTERVAL}s ==="
           }
 
           while [ $(( $(date +%s) - LOOP_START )) -lt $LOOP_SECONDS ]; do
@@ -93,7 +95,7 @@ jobs:
               --availability-domain "$AD" \
               --compartment-id "$COMPARTMENT_ID" \
               --shape VM.Standard.A1.Flex \
-              --shape-config '{"ocpus": 2, "memoryInGBs": 12}' \
+              --shape-config '{"ocpus": 4, "memoryInGBs": 24}' \
               --subnet-id "$SUBNET_ID" \
               --image-id "$IMAGE_ID" \
               --display-name hermes-vps \
@@ -106,11 +108,11 @@ jobs:
             if echo "$OUT" | grep -q "ocid1.instance"; then
               echo "LAN $COUNT | $START_UTC | interval_muc_tieu=${INTERVAL}s gap_thuc_te=${GAP}s oracle_tra_loi=${DUR}s | ket_qua=thanh-cong"
               echo "$OUT"
-              echo "THANH CONG 2 OCPU/12GB o $AD luc $START_UTC"
+              echo "THANH CONG 4 OCPU/24GB o $AD luc $START_UTC"
               IP=$(echo "$OUT" | grep -o '"public-ip": "[^"]*"' | head -1)
               echo "IP: $IP"
               if [ -n "$NTFY_TOPIC" ]; then
-                curl -s -d "Da tao xong Oracle VPS 2 OCPU / 12GB o $AD. $IP" "https://ntfy.sh/$NTFY_TOPIC" || true
+                curl -s -d "Da tao xong Oracle VPS 4 OCPU / 24GB o $AD. $IP" "https://ntfy.sh/$NTFY_TOPIC" || true
               fi
               summary
               exit 0
@@ -119,8 +121,13 @@ jobs:
               echo "$OUT"
               EXISTING2=$(oci --no-retry compute instance list -c "$COMPARTMENT_ID" --lifecycle-state RUNNING --query "data[?\"display-name\"=='hermes-vps'] | [0].id" --raw-output)
               echo "Kiem tra lai may hermes-vps RUNNING: $EXISTING2"
-              summary
-              exit 0
+              if [ -n "$EXISTING2" ] && [ "$EXISTING2" != "null" ]; then
+                echo "Da co may hermes-vps, dung san de tranh tao may thu hai."
+                summary
+                exit 0
+              fi
+              echo "Chua co may ma bi LimitExceeded: tran PAYG co the chua mo xong, nghi 300s roi thu lai."
+              sleep 300
             elif echo "$OUT" | grep -qiE "TooManyRequests|429"; then
               COUNT429=$((COUNT429 + 1))
               echo "LAN $COUNT | $START_UTC | interval_muc_tieu=${INTERVAL}s gap_thuc_te=${GAP}s oracle_tra_loi=${DUR}s | ket_qua=429 | BI 429 O INTERVAL=${INTERVAL}s"
@@ -146,5 +153,5 @@ jobs:
           done
 
           summary
-          echo "Het vong san V2 (~50 phut), cho run tiep theo trong hang doi."
+          echo "Het vong san V3 PAYG 4/24 (~50 phut), cho run tiep theo trong hang doi."
           exit 0
