@@ -1,12 +1,14 @@
 name: Oracle ARM Claim
-# Dat file nay vao: .github/workflows/claim.yml trong repo GitHub cua ban
-# Repo PHAI LA PUBLIC de duoc free unlimited minutes. Repo private chi co 2000 phut/thang, se het trong vai ngay.
+# Chi san 1 may duy nhat: VM.Standard.A1.Flex 2 OCPU / 12GB (bo han 1/6).
+# V1 TEST TAN SUAT: interval start-to-start bat dau 90s, moi lan Oracle tra loi that
+# "Out of host capacity" thi giam 10s (san 30s). Gap 429: nghi 180s, tang interval
+# them 60s (tran 180s) va khoa khong giam nua trong run nay.
+# --no-retry + OCI_CLI_MAX_RETRIES=0: moi lan xin la dung 1 API call.
 on:
   schedule:
-    - cron: '*/10 * * * *'  # 10 phut / lan. GitHub co the delay vai phut, dung cron-job.org goi workflow_dispatch se on dinh hon
+    - cron: '*/10 * * * *'
   workflow_dispatch:
 
-# Chi chay 1 lan mot luc: lan chay sau cho lan truoc xong moi chay, khong chong nhau gay 429
 concurrency:
   group: oracle-arm-claim
   cancel-in-progress: false
@@ -14,7 +16,7 @@ concurrency:
 jobs:
   claim:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 35
     steps:
       - name: Cai OCI CLI
         run: |
@@ -42,21 +44,22 @@ jobs:
           EOF
           chmod 600 ~/.oci/config
 
-      - name: Thu tao may - xoay het AD, thu 2 OCPU/12GB roi 1 OCPU/6GB
+      - name: San 2 OCPU/12GB - test tan suat cao nhat khong 429 (V1)
         env:
           COMPARTMENT_ID: ${{ secrets.OCI_COMPARTMENT_ID }}
           SUBNET_ID: ${{ secrets.OCI_SUBNET_ID }}
           IMAGE_ID: ${{ secrets.OCI_IMAGE_ID }}
           SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          OCI_CLI_MAX_RETRIES: "0"
         run: |
           set +e
-          # Lay danh sach AD - oci tra ve dang JSON ["AD-1"], can loc bo [ ] " , de chi con ten AD that
-          ADS=$(oci iam availability-domain list -c "$COMPARTMENT_ID" --query 'data[].name' --raw-output | tr -d '[]",')
+          ADS=$(oci --no-retry iam availability-domain list -c "$COMPARTMENT_ID" --query 'data[].name' --raw-output | tr -d '[]",')
           echo "ADs: $ADS"
+          AD=$(echo $ADS | awk '{print $1}')
+          echo "AD dung de san: $AD"
 
-          # Kiem tra da co may roi thi dung
-          EXISTING=$(oci compute instance list -c "$COMPARTMENT_ID" --lifecycle-state RUNNING --query "data[?\"display-name\"=='hermes-vps'] | [0].id" --raw-output)
+          EXISTING=$(oci --no-retry compute instance list -c "$COMPARTMENT_ID" --lifecycle-state RUNNING --query "data[?\"display-name\"=='hermes-vps'] | [0].id" --raw-output)
           if [ -n "$EXISTING" ] && [ "$EXISTING" != "null" ]; then
             echo "Da co may chay roi: $EXISTING, dung lai."
             exit 0
@@ -64,40 +67,87 @@ jobs:
 
           echo "$SSH_PUBLIC_KEY" > /tmp/ssh.pub
 
-          for SIZE in "2:12" "1:6"; do
-            OCPUS=${SIZE%:*}; MEM=${SIZE#*:}
-            for AD in $ADS; do
-              echo "[$(date)] Thu $OCPUS OCPU / ${MEM}GB o $AD"
-              OUT=$(oci compute instance launch \
-                --availability-domain "$AD" \
-                --compartment-id "$COMPARTMENT_ID" \
-                --shape VM.Standard.A1.Flex \
-                --shape-config "{\"ocpus\": $OCPUS, \"memoryInGBs\": $MEM}" \
-                --subnet-id "$SUBNET_ID" \
-                --image-id "$IMAGE_ID" \
-                --display-name hermes-vps \
-                --assign-public-ip true \
-                --boot-volume-size-in-gbs 50 \
-                --ssh-authorized-keys-file /tmp/ssh.pub 2>&1)
+          LOOP_SECONDS=1500
+          INTERVAL=90
+          LOCKED=0
+          COUNT=0
+          REAL=0
+          COUNT429=0
+          OTHER=0
+          LAST_START=0
+          LOOP_START=$(date +%s)
+
+          summary() {
+            echo "=== TONG KET V1: tong_lan_xin=$COUNT kiem_tra_that=$REAL so_lan_429=$COUNT429 loi_khac=$OTHER interval_cuoi=${INTERVAL}s khoa_interval=$LOCKED ==="
+          }
+
+          while [ $(( $(date +%s) - LOOP_START )) -lt $LOOP_SECONDS ]; do
+            COUNT=$((COUNT + 1))
+            START=$(date +%s)
+            START_UTC=$(date -u -d "@$START" +"%Y-%m-%dT%H:%M:%SZ")
+            if [ "$LAST_START" -gt 0 ]; then GAP=$((START - LAST_START)); else GAP=0; fi
+            LAST_START=$START
+
+            OUT=$(oci --no-retry compute instance launch \
+              --availability-domain "$AD" \
+              --compartment-id "$COMPARTMENT_ID" \
+              --shape VM.Standard.A1.Flex \
+              --shape-config '{"ocpus": 2, "memoryInGBs": 12}' \
+              --subnet-id "$SUBNET_ID" \
+              --image-id "$IMAGE_ID" \
+              --display-name hermes-vps \
+              --assign-public-ip true \
+              --boot-volume-size-in-gbs 50 \
+              --ssh-authorized-keys-file /tmp/ssh.pub 2>&1)
+            END=$(date +%s)
+            DUR=$((END - START))
+
+            if echo "$OUT" | grep -q "ocid1.instance"; then
+              echo "LAN $COUNT | $START_UTC | interval_muc_tieu=${INTERVAL}s gap_thuc_te=${GAP}s oracle_tra_loi=${DUR}s | ket_qua=thanh-cong"
               echo "$OUT"
-              if echo "$OUT" | grep -q "ocid1.instance"; then
-                echo "🎉 THANH CONG $OCPUS/$MEM o $AD"
-                IP=$(echo "$OUT" | grep -o '"public-ip": "[^"]*"' | head -1)
-                echo "IP: $IP"
-                # Gui thong bao qua ntfy.sh neu co dat NTFY_TOPIC
-                if [ -n "$NTFY_TOPIC" ]; then
-                  curl -s -d "Da tao xong Oracle VPS $OCPUS OCPU / ${MEM}GB o $AD. $IP" "https://ntfy.sh/$NTFY_TOPIC" || true
-                fi
-                exit 0
+              echo "THANH CONG 2 OCPU/12GB o $AD luc $START_UTC"
+              IP=$(echo "$OUT" | grep -o '"public-ip": "[^"]*"' | head -1)
+              echo "IP: $IP"
+              if [ -n "$NTFY_TOPIC" ]; then
+                curl -s -d "Da tao xong Oracle VPS 2 OCPU / 12GB o $AD. $IP" "https://ntfy.sh/$NTFY_TOPIC" || true
               fi
-              if echo "$OUT" | grep -qi "TooManyRequests\|429"; then
-                echo "Bi rate-limit, nghi 60s"
-                sleep 60
-              fi
-              # Nghi 3 phut giua lan to va lan nho (gioi han Oracle khoang 2 phut) de tranh 429
+              summary
+              exit 0
+            elif echo "$OUT" | grep -qi "LimitExceeded"; then
+              echo "LAN $COUNT | $START_UTC | interval_muc_tieu=${INTERVAL}s gap_thuc_te=${GAP}s oracle_tra_loi=${DUR}s | ket_qua=limit-exceeded"
+              echo "$OUT"
+              EXISTING2=$(oci --no-retry compute instance list -c "$COMPARTMENT_ID" --lifecycle-state RUNNING --query "data[?\"display-name\"=='hermes-vps'] | [0].id" --raw-output)
+              echo "Kiem tra lai may hermes-vps RUNNING: $EXISTING2"
+              summary
+              exit 0
+            elif echo "$OUT" | grep -qiE "TooManyRequests|429"; then
+              COUNT429=$((COUNT429 + 1))
+              echo "LAN $COUNT | $START_UTC | interval_muc_tieu=${INTERVAL}s gap_thuc_te=${GAP}s oracle_tra_loi=${DUR}s | ket_qua=429 | BI 429 O INTERVAL=${INTERVAL}s"
+              echo "$OUT" | head -20
+              INTERVAL=$((INTERVAL + 60))
+              if [ "$INTERVAL" -gt 180 ]; then INTERVAL=180; fi
+              LOCKED=1
+              echo "Nghi 180s, interval moi=${INTERVAL}s, khoa khong giam nua trong run nay."
               sleep 180
-            done
+            elif echo "$OUT" | grep -qiE "Out of host capacity|Out of capacity"; then
+              REAL=$((REAL + 1))
+              echo "LAN $COUNT | $START_UTC | interval_muc_tieu=${INTERVAL}s gap_thuc_te=${GAP}s oracle_tra_loi=${DUR}s | ket_qua=het-cho"
+              if [ "$LOCKED" -eq 0 ] && [ "$INTERVAL" -gt 30 ]; then
+                INTERVAL=$((INTERVAL - 10))
+              fi
+              SLEEP=$((INTERVAL - DUR))
+              if [ "$SLEEP" -lt 0 ]; then SLEEP=0; fi
+              echo "Interval tiep theo=${INTERVAL}s, ngu ${SLEEP}s."
+              sleep $SLEEP
+            else
+              OTHER=$((OTHER + 1))
+              echo "LAN $COUNT | $START_UTC | interval_muc_tieu=${INTERVAL}s gap_thuc_te=${GAP}s oracle_tra_loi=${DUR}s | ket_qua=loi-khac"
+              echo "$OUT" | head -20
+              echo "Nghi 60s, khong giam interval (van ${INTERVAL}s)."
+              sleep 60
+            fi
           done
-          echo "Het capacity lan nay, cho cron lan sau (10 phut)."
-          # Exit 0 de workflow khong bao do - het capacity la binh thuong
+
+          summary
+          echo "Het vong test V1 (~25 phut), cho run tiep theo trong hang doi."
           exit 0
